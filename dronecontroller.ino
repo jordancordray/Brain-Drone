@@ -1,11 +1,19 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include "BluetoothSerial.h"
+#include <Wire.h>
+
+// Macros for working with the accelerometer
+#define MPU_ADDR      0x68
+#define PWR_MGMT_1    0x6B
+#define PWR_MGMT_2    0x6C
+#define ACCEL_CONFIG  0x1C
+#define ACCEL_XOUT_H  0x3B
 
 #define SPEED 10
 #define ATTENTION_THRESHOLD 80
 #define MEDITATION_THRESHOLD 80
-#define ENABLE_DRONE 1   // 0 = just print commands (BCI testing), 1 = really talk to the Tello
+#define ENABLE_DRONE 0   // 0 = just print commands (BCI testing), 1 = really talk to the Tello
 
 #define BUTTON_PIN 2
 
@@ -31,8 +39,16 @@ struct MindState {
   int signalQuality;   // 0 = good, 200 = no contact
 };
 
+struct AccelerometerState {
+  float x;
+  float y;
+};
+
 static MindState mind = {0, 0, 200};
+static AccelerometerState accelerometer = {0, 0};
 static SemaphoreHandle_t mindMutex;
+static SemaphoreHandle_t accelerometerMutex;
+static SemaphoreHandle_t udpMutex;
 static TaskHandle_t droneTaskHandle = NULL;
 static volatile bool isFlying = false;
 
@@ -66,20 +82,65 @@ static bool determineMeditation(const MindState& m) {
   return (m.meditation >= MEDITATION_THRESHOLD && m.meditation > m.attention);
 }
 
+static AccelerometerState getAccelerometer() {
+  AccelerometerState copy;
+  xSemaphoreTake(accelerometerMutex, portMAX_DELAY);
+  copy = accelerometer;
+  xSemaphoreGive(accelerometerMutex);
+  return copy;
+}
+static void setAccelerometerField(bool x, int value)
+{
+  xSemaphoreTake(accelerometerMutex, portMAX_DELAY);
+  if (x) accelerometer.x = value / 16384.0;
+  else accelerometer.y = value / 163484.0;
+  xSemaphoreGive(accelerometerMutex);
+}
+
+static int determineX(const AccelerometerState& a)
+{
+  if(a.x < -0.5)
+    return 1;
+  else if (a.x > 0.5)
+    return -1;
+
+  return 0;
+}
+
+static int determineY(const AccelerometerState& a)
+{
+  if (a.y > 0.5)
+    return 1;
+  else if (a.y < -0.5)
+    return -1;
+
+  return 0;
+}
+
+// -----------Accelerometer write command--------------------------
+void writeReg(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
 // ---------- Drone commands (only called from droneTask) ----------
 static void sendCommand(const char* cmd) {
 #if ENABLE_DRONE
+  xSemaphoreTake(udpMutex, portMAX_DELAY);
   udp.beginPacket(telloIP, telloPort);
   udp.print(cmd);
   udp.endPacket();
+  xSemaphoreGive(udpMutex);
 #endif
   Serial.print("Sent: ");
   Serial.println(cmd);
 }
 
-static void sendRC(int fb) {
+static void sendRC(int fb, int ud, int yaw) {
   char cmd[32];
-  snprintf(cmd, sizeof(cmd), "rc 0 %d 0 0", fb);
+  snprintf(cmd, sizeof(cmd), "rc 0 %d %d %d", fb, ud, yaw);
   sendCommand(cmd);
 }
 
@@ -179,7 +240,6 @@ void droneTask(void* pvParameters) {
     xTaskNotifyWait(0, 0xFFFFFFFF, &events, pdMS_TO_TICKS(100));  // clear all bits on exit
 
     if (events & EVT_BUTTON) {
-      // Example: button always lands (a safe "stop" button)
       sendCommand("land");
       isFlying = false;
     }
@@ -192,11 +252,14 @@ void droneTask(void* pvParameters) {
     if (!isFlying) continue;
 
     MindState m = getMind();
+    AccelerometerState a = getAccelerometer();
     if (m.signalQuality != 0) {
       sendCommand("rc 0 0 0 0");           // bad signal: hover
     } else {
       int fb = (determineAttention(m) - determineMeditation(m)) * SPEED;
-      sendRC(fb);
+      int ud = (determineY(a)) * SPEED;
+      int yaw = (determineX(a)) * SPEED;
+      sendRC(fb, ud, yaw);
     }
   }
 }
@@ -239,14 +302,65 @@ void buttonTask(void* pvParameters) {
   }
 }
 
+// Task 5: Receive messages from the drone
+static void rxTask(void* pvParameters) {
+  char buf[128];
+
+  for (;;) {
+    int len = 0;
+
+    xSemaphoreTake(udpMutex, portMAX_DELAY);
+    if (udp.parsePacket() > 0) {
+      len = udp.read(buf, sizeof(buf) - 1);
+    }
+    xSemaphoreGive(udpMutex);
+
+    if (len > 0) {
+      buf[len] = '\0';
+      // strip trailing \r\n
+      while (len > 0 && (buf[len - 1] == '\r' || buf[len - 1] == '\n')) buf[--len] = '\0';
+
+      Serial.printf("Reply: %s\n", buf);
+
+      if (strcmp(buf, "error") == 0) {
+        sendCommand("land");
+        isFlying = false;
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+// Task 6: Accelerometer reading
+static void accelerometerTask(void* pvParameters) {
+  for (;;) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(ACCEL_XOUT_H);
+    Wire.endTransmission(false);
+
+    if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)6) == 6) {
+      int16_t ax = Wire.read() << 8; ax |= Wire.read();
+      int16_t ay = Wire.read() << 8; ay |= Wire.read();
+      setAccelerometerField(true, ax);
+      setAccelerometerField(false, ay);
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
+
 // ================= SETUP =================
 void setup() {
   Serial.begin(115200);
   mindMutex = xSemaphoreCreateMutex();
+  udpMutex = xSemaphoreCreateMutex();
+  accelerometerMutex = xSemaphoreCreateMutex();
 
   SerialBT.begin("ESP32-master", true);
   SerialBT.setPin("0000", 4);
 
+  //Connect to Mindwave Mobile
   Serial.println("Connecting to Mindwave Mobile 2...");
   while (!SerialBT.connect(DEVICE_NAME)) {
     Serial.println("Retrying (is the headset in pairing mode?)");
@@ -254,6 +368,7 @@ void setup() {
   }
   Serial.println("Connected!");
 
+//Connect to drone
 #if ENABLE_DRONE
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid);
@@ -261,14 +376,30 @@ void setup() {
   while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
   Serial.println("\nConnected, IP: " + WiFi.localIP().toString());
   udp.begin(telloPort);
-  sendCommand("command");                  // enter SDK mode
+  sendCommand("command");
 #endif
+
+  //Setup accelerometer
+  Wire.begin(21, 22);
+  Wire.setClock(400000);
+
+  writeReg(PWR_MGMT_1, 0x80);    // reset
+  delay(100);
+  writeReg(PWR_MGMT_1, 0x01);    // wake, PLL clock
+  writeReg(PWR_MGMT_2, 0x07);    // disable gyro axes (accel only)
+  writeReg(ACCEL_CONFIG, 0x00);  // ±2g (0x08=±4g, 0x10=±8g, 0x18=±16g)
 
   // function, name, stack (bytes), param, priority, handle, core
   xTaskCreatePinnedToCore(bciTask,     "bci",     4096, NULL, 3, NULL,             1);
   xTaskCreatePinnedToCore(droneTask,   "drone",   4096, NULL, 2, &droneTaskHandle, 1);
   xTaskCreatePinnedToCore(monitorTask, "monitor", 3072, NULL, 1, NULL,             1);
   xTaskCreatePinnedToCore(buttonTask, "button", 2048, NULL, 2, &buttonTaskHandle, 1);
+  #if ENABLE_DRONE
+    xTaskCreatePinnedToCore(rxTask, "rx", 3072, NULL, 2, NULL, 1);
+  #endif
+  xTaskCreatePinnedToCore(accelerometerTask, "accelerometer", 4096, NULL, 2, NULL, 1);
 
   vTaskDelete(NULL);   // setup/loop task isn't needed anymore
 }
+
+void loop(){}
