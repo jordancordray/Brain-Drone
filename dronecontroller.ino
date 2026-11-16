@@ -10,12 +10,14 @@
 #define ACCEL_CONFIG  0x1C
 #define ACCEL_XOUT_H  0x3B
 
-#define SPEED 10
-#define ATTENTION_THRESHOLD 80
-#define MEDITATION_THRESHOLD 80
-#define ENABLE_DRONE 0   // 0 = just print commands (BCI testing), 1 = really talk to the Tello
+#define SPEED 20
+#define TURN_SPEED 40
+#define ATTENTION_THRESHOLD 60
+#define MEDITATION_THRESHOLD 70
+#define ENABLE_DRONE 1   // 0 = just print commands, 1 = really talk to the Tello
+#define ENABLE_MIND 1  // 0 = just print commands, 1 = really receive from the Mindwave Mobile 2
 
-#define BUTTON_PIN 2
+#define BUTTON_PIN 4
 
 #define EVT_BLINK   (1 << 0)
 #define EVT_BUTTON  (1 << 1)
@@ -25,6 +27,7 @@
 // ---------- Bluetooth (BCI) ----------
 BluetoothSerial SerialBT;
 const char* DEVICE_NAME = "MindWave Mobile";
+static bool btwasStarted = false;
 
 // ---------- Wifi (drone) ----------
 const char* ssid = "TELLO-C7127B";
@@ -51,8 +54,9 @@ static SemaphoreHandle_t accelerometerMutex;
 static SemaphoreHandle_t udpMutex;
 static TaskHandle_t droneTaskHandle = NULL;
 static volatile bool isFlying = false;
-
+static TaskHandle_t bciTaskHandle = NULL;
 static TaskHandle_t buttonTaskHandle = NULL;
+
 
 // Counters (written by bciTask, only read by monitorTask)
 static volatile uint32_t totalBytesReceived = 0, validPacketCount = 0, badChecksumCount = 0;
@@ -93,7 +97,7 @@ static void setAccelerometerField(bool x, int value)
 {
   xSemaphoreTake(accelerometerMutex, portMAX_DELAY);
   if (x) accelerometer.x = value / 16384.0;
-  else accelerometer.y = value / 163484.0;
+  else accelerometer.y = value / 16384.0;
   xSemaphoreGive(accelerometerMutex);
 }
 
@@ -134,8 +138,8 @@ static void sendCommand(const char* cmd) {
   udp.endPacket();
   xSemaphoreGive(udpMutex);
 #endif
-  Serial.print("Sent: ");
-  Serial.println(cmd);
+  // Serial.print("Sent: ");
+  //Serial.println(cmd);
 }
 
 static void sendRC(int fb, int ud, int yaw) {
@@ -235,16 +239,13 @@ void bciTask(void* pvParameters) {
 // Task 2: turn mind state into drone commands at a steady rate.
 // The notification wait doubles as the 100 ms timer, so a blink wakes it immediately.
 void droneTask(void* pvParameters) {
+  sendCommand("battery?");
   for (;;) {
     uint32_t events = 0;
     xTaskNotifyWait(0, 0xFFFFFFFF, &events, pdMS_TO_TICKS(100));  // clear all bits on exit
 
-    if (events & EVT_BUTTON) {
-      sendCommand("land");
-      isFlying = false;
-    }
-
     if (events & EVT_BLINK) {
+      Serial.println("Blink");
       if (!isFlying) { sendCommand("takeoff"); isFlying = true; }
       else           { sendCommand("land");    isFlying = false; }
     }
@@ -254,11 +255,11 @@ void droneTask(void* pvParameters) {
     MindState m = getMind();
     AccelerometerState a = getAccelerometer();
     if (m.signalQuality != 0) {
-      sendCommand("rc 0 0 0 0");           // bad signal: hover
+       sendCommand("rc 0 0 0 0");           // bad signal: hover
     } else {
-      int fb = (determineAttention(m) - determineMeditation(m)) * SPEED;
-      int ud = (determineY(a)) * SPEED;
-      int yaw = (determineX(a)) * SPEED;
+      int fb = (determineMeditation(m) - determineAttention(m)) * SPEED;
+      int ud = (determineY(a)) * TURN_SPEED;
+      int yaw = (determineX(a)) * TURN_SPEED;
       sendRC(fb, ud, yaw);
     }
   }
@@ -268,10 +269,12 @@ void droneTask(void* pvParameters) {
 void monitorTask(void* pvParameters) {
   for (;;) {
     MindState m = getMind();
+    AccelerometerState a = getAccelerometer();
     Serial.printf("[bt=%d bytes=%lu ok=%lu bad=%lu | att=%d med=%d sig=%d flying=%d]\n",
                   SerialBT.connected(), (unsigned long)totalBytesReceived,
                   (unsigned long)validPacketCount, (unsigned long)badChecksumCount,
                   m.attention, m.meditation, m.signalQuality, isFlying);
+    Serial.printf("Accelerometer: %f, %f\n", a.x, a.y);          
     vTaskDelay(pdMS_TO_TICKS(2000));
   }
 }
@@ -292,11 +295,15 @@ void buttonTask(void* pvParameters) {
     vTaskDelay(pdMS_TO_TICKS(30));             // let the contacts settle
 
     if (digitalRead(BUTTON_PIN) == LOW) {      // still pressed = real press
-      xTaskNotify(droneTaskHandle, EVT_BUTTON, eSetBits);
+      Serial.print("Clicked");
+      if (isFlying) { sendCommand("land"); vTaskDelay(pdMS_TO_TICKS(200)); }
 
-      while (digitalRead(BUTTON_PIN) == LOW)   // wait for release
-        vTaskDelay(pdMS_TO_TICKS(10));
-      vTaskDelay(pdMS_TO_TICKS(30));
+      if (bciTaskHandle) vTaskSuspend(bciTaskHandle);   // stop reading from SerialBT first
+      SerialBT.disconnect();
+      vTaskDelay(pdMS_TO_TICKS(500));                   // give the link time to actually close
+      SerialBT.end();
+      vTaskDelay(pdMS_TO_TICKS(200));
+      ESP.restart();
     }
     ulTaskNotifyTake(pdTRUE, 0);               // discard bounce edges that queued up
   }
@@ -321,11 +328,6 @@ static void rxTask(void* pvParameters) {
       while (len > 0 && (buf[len - 1] == '\r' || buf[len - 1] == '\n')) buf[--len] = '\0';
 
       Serial.printf("Reply: %s\n", buf);
-
-      if (strcmp(buf, "error") == 0) {
-        sendCommand("land");
-        isFlying = false;
-      }
     }
 
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -359,7 +361,7 @@ void setup() {
 
   SerialBT.begin("ESP32-master", true);
   SerialBT.setPin("0000", 4);
-
+#if ENABLE_MIND
   //Connect to Mindwave Mobile
   Serial.println("Connecting to Mindwave Mobile 2...");
   while (!SerialBT.connect(DEVICE_NAME)) {
@@ -367,6 +369,7 @@ void setup() {
     delay(1000);
   }
   Serial.println("Connected!");
+#endif
 
 //Connect to drone
 #if ENABLE_DRONE
@@ -380,7 +383,7 @@ void setup() {
 #endif
 
   //Setup accelerometer
-  Wire.begin(21, 22);
+  Wire.begin(21, 22); //22 SCL, 21 SDA
   Wire.setClock(400000);
 
   writeReg(PWR_MGMT_1, 0x80);    // reset
@@ -390,10 +393,12 @@ void setup() {
   writeReg(ACCEL_CONFIG, 0x00);  // ±2g (0x08=±4g, 0x10=±8g, 0x18=±16g)
 
   // function, name, stack (bytes), param, priority, handle, core
-  xTaskCreatePinnedToCore(bciTask,     "bci",     4096, NULL, 3, NULL,             1);
+  #if ENABLE_MIND
+    xTaskCreatePinnedToCore(bciTask,     "bci",     4096, NULL, 3, &bciTaskHandle,             1);
+  #endif
   xTaskCreatePinnedToCore(droneTask,   "drone",   4096, NULL, 2, &droneTaskHandle, 1);
   xTaskCreatePinnedToCore(monitorTask, "monitor", 3072, NULL, 1, NULL,             1);
-  xTaskCreatePinnedToCore(buttonTask, "button", 2048, NULL, 2, &buttonTaskHandle, 1);
+  xTaskCreatePinnedToCore(buttonTask, "button", 4096, NULL, 2, &buttonTaskHandle, 1);
   #if ENABLE_DRONE
     xTaskCreatePinnedToCore(rxTask, "rx", 3072, NULL, 2, NULL, 1);
   #endif
