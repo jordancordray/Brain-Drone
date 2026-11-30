@@ -1,159 +1,173 @@
 #include "BluetoothSerial.h"
 
-#ifndef LED_BUILTIN
-#define LED_BUILTIN 2
-#endif
-
 BluetoothSerial SerialBT;
+
 const char* DEVICE_NAME = "MindWave Mobile";
+const char* ESP32_NAME = "ESP32-Master";
 
-// Stats counters
-static uint32_t badChecksumCount = 0;
-static uint32_t validPacketCount = 0;
-static uint32_t totalBytesReceived = 0;
+uint8_t payload[169];
 
-// Reads one byte from the stream and counts it. Returns -1 if nothing arrives.
-static int readByteCounted() {
-  int b = SerialBT.read();
-  if (b >= 0) totalBytesReceived++;
-  return b;
-}
+uint32_t totalBytesReceived = 0;
+uint32_t validPacketCount = 0;
+uint32_t badChecksumCount = 0;
 
-static int readByteWithTimeout() {
+int readByteWithTimeout(uint32_t timeoutMs = 100) {
   uint32_t start = millis();
+
   while (!SerialBT.available()) {
-    if (millis() - start > 100) return -1;
-    delay(1);  // yield instead of busy-waiting
+    if (millis() - start >= timeoutMs) {
+      return -1;
+    }
+    delay(1);
   }
-  return readByteCounted();
+
+  totalBytesReceived++;
+  return SerialBT.read();
 }
 
-// Prints a status line once per second and blinks the LED while data flows.
-static void reportStatus() {
-  static uint32_t lastReportMs = 0;
-  static uint32_t lastBytes = 0;
+int readPacket(uint8_t* buffer) {
+  int length = readByteWithTimeout();
 
-  uint32_t now = millis();
-  if (now - lastReportMs < 1000) return;
-  lastReportMs = now;
-
-  uint32_t delta = totalBytesReceived - lastBytes;
-  lastBytes = totalBytesReceived;
-
-  if (delta == 0) {
-    Serial.printf("[status] NO DATA in last second (connected: %s)\n",
-                  SerialBT.connected() ? "yes" : "no");
-    digitalWrite(LED_BUILTIN, LOW);
-  } else {
-    Serial.printf("[status] +%lu B/s | total: %lu B | valid pkts: %lu | bad checksums: %lu\n",
-                  (unsigned long)delta,
-                  (unsigned long)totalBytesReceived,
-                  (unsigned long)validPacketCount,
-                  (unsigned long)badChecksumCount);
-    digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));  // toggle each second of activity
+  if (length < 1 || length > 169) {
+    return 0;
   }
-}
-
-// Reads one full packet after the sync bytes. Returns payload length, or 0 on failure.
-static int readPacket(uint8_t* payload) {
-  int payloadLength;
-  do {
-    payloadLength = readByteWithTimeout();
-  } while (payloadLength == 0xAA);
-
-  if (payloadLength < 1 || payloadLength > 169) return 0;
 
   uint8_t sum = 0;
-  for (int i = 0; i < payloadLength; i++) {
-    int b = readByteWithTimeout();
-    if (b < 0) return 0;
-    payload[i] = (uint8_t)b;
-    sum += (uint8_t)b;
+
+  for (int i = 0; i < length; i++) {
+    int value = readByteWithTimeout();
+
+    if (value < 0) {
+      return 0;
+    }
+
+    buffer[i] = (uint8_t)value;
+    sum += buffer[i];
   }
 
   int checksum = readByteWithTimeout();
-  if (checksum < 0) return 0;
-  if ((uint8_t)(~sum) != (uint8_t)checksum) {
+
+  if (checksum < 0 || (uint8_t)(~sum) != (uint8_t)checksum) {
     badChecksumCount++;
     return 0;
   }
 
   validPacketCount++;
-  return payloadLength;
+  return length;
 }
 
-static void parsePayload(const uint8_t* payload, int payloadLength) {
-  static uint32_t lastBlinkMs = 0;
+void parsePayload(const uint8_t* buffer, int length) {
   int i = 0;
 
-  while (i < payloadLength) {
-    while (i < payloadLength && payload[i] == 0x55) i++;  // skip EXCODE padding
-    if (i >= payloadLength) break;
+  while (i < length) {
+    // Skip EXCODE bytes.
+    while (i < length && buffer[i] == 0x55) {
+      i++;
+    }
 
-    uint8_t rowCode = payload[i++];
-    if (i >= payloadLength) break;
-    uint8_t valueLength = (rowCode >= 0x80) ? payload[i++] : 1;
-    if (i + valueLength > payloadLength) break;
+    if (i >= length) {
+      break;
+    }
 
-    switch (rowCode) {
-      case 0x02:  // poor signal quality
-        break;
-      case 0x04:
-        Serial.printf("attention: %d\n", payload[i]);
-        break;
-      case 0x05:
-        Serial.printf("meditation: %d\n", payload[i]);
-        break;
-      case 0x80: {
-        if (valueLength >= 2) {
-          int16_t raw = (int16_t)((payload[i] << 8) | payload[i + 1]);
-          if (raw <= -2048) {
-            if (millis() - lastBlinkMs > 1000) {
-              Serial.println("Blink");
-            }
-            lastBlinkMs = millis();
-          }
-        }
+    uint8_t code = buffer[i++];
+
+    uint8_t valueLength = 1;
+
+    if (code >= 0x80) {
+      if (i >= length) {
         break;
       }
+
+      valueLength = buffer[i++];
     }
+
+    if (i + valueLength > length) {
+      break;
+    }
+
+    switch (code) {
+      case 0x02:  // Poor signal
+        Serial.printf("Poor signal: %u\n", buffer[i]);
+        break;
+
+      case 0x04:  // Attention
+        Serial.printf("Attention: %u\n", buffer[i]);
+        break;
+
+      case 0x05:  // Meditation
+        Serial.printf("Meditation: %u\n", buffer[i]);
+        break;
+
+      case 0x16:  // Blink strength
+        Serial.printf("Blink: %u\n", buffer[i]);
+        break;
+
+      case 0x80:  // Raw EEG wave value
+        if (valueLength == 2) {
+          int16_t rawValue =
+              (int16_t)(((uint16_t)buffer[i] << 8) | buffer[i + 1]);
+
+          Serial.printf("Raw EEG: %d\n", rawValue);
+        }
+        break;
+
+      default:
+        break;
+    }
+
     i += valueLength;
   }
 }
 
-uint8_t payload[170];
-uint8_t previousByte = 0;
-
 void setup() {
   Serial.begin(115200);
-  pinMode(LED_BUILTIN, OUTPUT);
+  delay(1000);
 
-  SerialBT.begin("ESP32-master", true);  // true = master mode
+  Serial.println();
+  Serial.println("Starting Bluetooth...");
+
+  // true enables master mode.
+  if (!SerialBT.begin(ESP32_NAME, true)) {
+    Serial.println("Bluetooth initialization failed.");
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  // MindWave Mobile headsets commonly use PIN 0000.
   SerialBT.setPin("0000", 4);
 
-  Serial.println("Connecting to MindWave Mobile...");
+  Serial.printf("Connecting to %s...\n", DEVICE_NAME);
+
   while (!SerialBT.connect(DEVICE_NAME)) {
-    Serial.println("Retrying (is the headset in pairing mode?)");
-    delay(1000);
+    Serial.println("Connection failed. Retrying...");
+    delay(2000);
   }
-  Serial.println("Connected!");
+
+  Serial.println("Connected to MindWave Mobile.");
 }
 
 void loop() {
-  reportStatus();
-
   if (!SerialBT.available()) {
     delay(1);
     return;
   }
 
-  uint8_t currentByte = (uint8_t)readByteCounted();
+  int firstByte = readByteWithTimeout();
 
-  bool isSyncPair = (previousByte == 0xAA && currentByte == 0xAA);
-  previousByte = currentByte;
-  if (!isSyncPair) return;
-  previousByte = 0;
+  if (firstByte != 0xAA) {
+    return;
+  }
 
-  int len = readPacket(payload);
-  if (len > 0) parsePayload(payload, len);
+  int secondByte = readByteWithTimeout();
+
+  if (secondByte != 0xAA) {
+    return;
+  }
+
+  int packetLength = readPacket(payload);
+
+  if (packetLength > 0) {
+    parsePayload(payload, packetLength);
+  }
 }
