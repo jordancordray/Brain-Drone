@@ -7,18 +7,25 @@ The ESP32 is running multiple tasks on FreeRTOS to handle things such as receivi
 # Controls
 
 Hard Blink -> Takeoff / Land
+
 High meditation -> Forward
+
 High attention -> Backward
+
 Arm turned right -> Turn right
+
 Arm turned left -> Turn left
+
 Arm moved up -> Up
+
 Arm moved down -> Down
 
 ## Threshholds for the drone controls
 Accelerometer rotation and movement: above |0.5|
-Attention value: above 60
-Meditation value: above 70
 
+Attention value: above 60
+
+Meditation value: above 70
 
 # Set up:
 
