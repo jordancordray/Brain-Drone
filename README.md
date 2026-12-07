@@ -37,5 +37,5 @@ Button -> D4
 
 Ground and 3.3V connection
 
-# Demonstration Video
-https://youtu.be/H6qLXz7FZmk
+# Demonstration Videos
+A demonstration video and our raw footage can be found [[here]](https://www.youtube.com/playlist?list=PLNqVflx1jKQM)
